@@ -32,7 +32,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{ElementState, Touch, TouchPhase, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, Touch, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
     platform::pump_events::EventLoopExtPumpEvents,
     window::{Window as WinitWindow, WindowAttributes, WindowId},
@@ -419,6 +419,20 @@ impl<F: FnMut(WinitEvent)> WinitEventLoopApp<'_, F> {
 }
 
 impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            (self.callback)(WinitEvent::PointerMotionRelative {
+                delta_x: delta.0,
+                delta_y: delta.1,
+            });
+        }
+    }
+
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
         (self.callback)(WinitEvent::Input(InputEvent::DeviceAdded {
             device: WinitVirtualDevice,
@@ -699,6 +713,14 @@ pub enum WinitEvent {
 
     /// An input event occurred.
     Input(InputEvent<WinitInput>),
+
+    /// Relative pointer motion, available while the pointer is locked.
+    PointerMotionRelative {
+        /// Horizontal delta in surface pixels.
+        delta_x: f64,
+        /// Vertical delta in surface pixels.
+        delta_y: f64,
+    },
 
     /// The user requested to close the window.
     CloseRequested,
