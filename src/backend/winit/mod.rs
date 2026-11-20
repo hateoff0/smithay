@@ -106,10 +106,6 @@ where
     R: From<GlesRenderer> + Bind<EGLSurface>,
     crate::backend::SwapBuffersError: From<R::Error>,
 {
-    let span = info_span!("backend_winit", window = tracing::field::Empty);
-    let _guard = span.enter();
-    info!("Initializing a winit backend");
-
     let event_loop = EventLoop::builder().build().map_err(Error::EventLoopCreation)?;
 
     // TODO: Create window in `resumed`?
@@ -120,10 +116,67 @@ where
             .map_err(Error::WindowCreation)?,
     );
 
+    let backend = init_from_window_with_gl_attr(window.clone(), gl_attributes)?;
+    let is_x11 = window_is_x11(&window);
+    let scale_factor = window.scale_factor();
+
+    event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+    let event_loop = Generic::new(event_loop, Interest::READ, calloop::Mode::Level);
+
+    Ok((
+        backend,
+        WinitEventLoop {
+            inner: WinitEventLoopInner {
+                scale_factor,
+                clock: Clock::<Monotonic>::new(),
+                key_counter: 0,
+                window: Some(window),
+                is_x11,
+            },
+            fake_token: None,
+            event_loop,
+            pending_events: Vec::new(),
+            span: info_span!("backend_winit"),
+        },
+    ))
+}
+
+/// Create a [`WinitGraphicsBackend`] for a window that already exists.
+///
+/// Use this with [`WinitEventLoop::create_window`] to show a window again after it
+/// was dropped, for example to reopen a detached compositor without restarting it.
+pub fn init_from_window<R>(window: Arc<WinitWindow>) -> Result<WinitGraphicsBackend<R>, Error>
+where
+    R: From<GlesRenderer> + Bind<EGLSurface>,
+    crate::backend::SwapBuffersError: From<R::Error>,
+{
+    init_from_window_with_gl_attr(
+        window,
+        GlAttributes {
+            version: (3, 0),
+            profile: None,
+            debug: cfg!(debug_assertions),
+            vsync: false,
+        },
+    )
+}
+
+fn init_from_window_with_gl_attr<R>(
+    window: Arc<WinitWindow>,
+    gl_attributes: GlAttributes,
+) -> Result<WinitGraphicsBackend<R>, Error>
+where
+    R: From<GlesRenderer> + Bind<EGLSurface>,
+    crate::backend::SwapBuffersError: From<R::Error>,
+{
+    let span = info_span!("backend_winit", window = tracing::field::Empty);
+    let _guard = span.enter();
+    info!("Initializing a winit backend");
+
     span.record("window", Into::<u64>::into(window.id()));
     debug!("Window created");
 
-    let (display, context, surface, is_x11) = {
+    let (display, context, surface, _is_x11) = {
         let display = unsafe { EGLDisplay::new(window.clone())? };
 
         let context =
@@ -184,33 +237,15 @@ where
 
     drop(_guard);
 
-    event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
-    let event_loop = Generic::new(event_loop, Interest::READ, calloop::Mode::Level);
-
-    Ok((
-        WinitGraphicsBackend {
-            window: window.clone(),
-            span: span.clone(),
-            _display: display,
-            egl_surface: surface,
-            damage_tracking,
-            bind_size: None,
-            renderer,
-        },
-        WinitEventLoop {
-            inner: WinitEventLoopInner {
-                scale_factor: window.scale_factor(),
-                clock: Clock::<Monotonic>::new(),
-                key_counter: 0,
-                window,
-                is_x11,
-            },
-            fake_token: None,
-            event_loop,
-            pending_events: Vec::new(),
-            span,
-        },
-    ))
+    Ok(WinitGraphicsBackend {
+        window,
+        span,
+        _display: display,
+        egl_surface: surface,
+        damage_tracking,
+        bind_size: None,
+        renderer,
+    })
 }
 
 /// Errors thrown by the `winit` backends
@@ -355,11 +390,21 @@ where
 
 #[derive(Debug)]
 struct WinitEventLoopInner {
-    window: Arc<WinitWindow>,
+    /// The current host window. The loop outlives a detached window, so this is
+    /// `None` between [`WinitEventLoop::release_window`] and the next
+    /// [`WinitEventLoop::create_window`].
+    window: Option<Arc<WinitWindow>>,
     clock: Clock<Monotonic>,
     key_counter: u32,
     is_x11: bool,
     scale_factor: f64,
+}
+
+fn window_is_x11(window: &WinitWindow) -> bool {
+    matches!(
+        window.window_handle().map(|handle| handle.as_raw()),
+        Ok(RawWindowHandle::Xlib(_))
+    )
 }
 
 /// Abstracted event loop of a [`WinitWindow`].
@@ -377,6 +422,42 @@ pub struct WinitEventLoop {
 }
 
 impl WinitEventLoop {
+    /// Create a host window and dispatch its events from this loop.
+    ///
+    /// This is the reattach path: the loop survives after [`release_window`], and a
+    /// new window can be created later without restarting the compositor. Pair it
+    /// with [`init_from_window`] to get a renderer for the new window.
+    ///
+    /// [`release_window`]: WinitEventLoop::release_window
+    pub fn create_window(
+        &mut self,
+        attributes: WindowAttributes,
+    ) -> Result<Arc<WinitWindow>, Error> {
+        // SAFETY: we don't drop event loop ourselves and we are not inside
+        // `pump_app_events`, so no callback can observe the loop mutably at once.
+        let event_loop = unsafe { self.event_loop.get_mut() };
+        #[allow(deprecated)]
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(Error::WindowCreation)?,
+        );
+        self.inner.scale_factor = window.scale_factor();
+        self.inner.is_x11 = window_is_x11(&window);
+        self.inner.window = Some(window.clone());
+        Ok(window)
+    }
+
+    /// Stop dispatching events for the window and drop the loop's reference to it.
+    ///
+    /// The caller drops its own reference to destroy the window; the loop keeps
+    /// running without one so a later [`create_window`] can attach a new window.
+    ///
+    /// [`create_window`]: WinitEventLoop::create_window
+    pub fn release_window(&mut self) {
+        self.inner.window = None;
+    }
+
     /// Processes new events of the underlying event loop and calls the provided callback.
     ///
     /// You need to periodically call this function to keep the underlying event loop and
@@ -439,7 +520,15 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
         }));
     }
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        // A detached loop has no window, and a reattached one must ignore events
+        // that were queued for the window it replaced.
+        let Some(window) = self.inner.window.clone() else {
+            return;
+        };
+        if window.id() != window_id {
+            return;
+        }
         match event {
             WindowEvent::Resized(size) => {
                 trace!("Resizing window to {size:?}");
@@ -456,7 +545,7 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
             } => {
                 trace!("Scale factor changed to {new_scale_factor}");
                 self.inner.scale_factor = new_scale_factor;
-                let (w, h): (i32, i32) = self.inner.window.inner_size().into();
+                let (w, h): (i32, i32) = window.inner_size().into();
                 (self.callback)(WinitEvent::Resized {
                     size: (w, h).into(),
                     scale_factor: self.inner.scale_factor,
@@ -493,7 +582,7 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
                 (self.callback)(WinitEvent::Input(event));
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let size = self.inner.window.inner_size();
+                let size = window.inner_size();
                 let x = position.x / size.width as f64;
                 let y = position.y / size.height as f64;
                 let event = InputEvent::PointerMotionAbsolute {
@@ -531,7 +620,7 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
                 id,
                 ..
             }) => {
-                let size = self.inner.window.inner_size();
+                let size = window.inner_size();
                 let x = location.x / size.width as f64;
                 let y = location.y / size.width as f64;
                 let event = InputEvent::TouchDown {
@@ -551,7 +640,7 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
                 id,
                 ..
             }) => {
-                let size = self.inner.window.inner_size();
+                let size = window.inner_size();
                 let x = location.x / size.width as f64;
                 let y = location.y / size.width as f64;
                 let event = InputEvent::TouchMotion {
@@ -572,7 +661,7 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
                 id,
                 ..
             }) => {
-                let size = self.inner.window.inner_size();
+                let size = window.inner_size();
                 let x = location.x / size.width as f64;
                 let y = location.y / size.width as f64;
                 let event = InputEvent::TouchMotion {
